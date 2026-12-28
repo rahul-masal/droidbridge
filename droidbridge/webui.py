@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from . import apps as apps_mod
+from . import apps as apps_mod, remotes
 from .core import ADB_PORT, Adb
 from .mirror import launch_scrcpy
 from .scan import default_subnet, scan_subnet
@@ -134,6 +134,15 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"error": str(e)}, 500)
 
     # -- handlers ----------------------------------------------------------- #
+    def _public_blocked(self, body, host, port) -> bool:
+        """Public-IP guard: ask the browser to confirm; it retries with allow_public."""
+        if body.get("allow_public") is True:
+            return False
+        warning = remotes.public_warning(host, port)
+        if warning:
+            self._send_json({"error": warning, "needs_confirm": True}, 409)
+        return bool(warning)
+
     def _devices(self):
         out = []
         for d in CTX.adb.devices():
@@ -151,9 +160,14 @@ class Handler(BaseHTTPRequestHandler):
     def _api_connect(self):
         b = self._json_body()
         host = b.get("host", "").strip()
-        port = int(b.get("port", CTX.port))
         if not host:
             return self._send_json({"error": "host required"}, 400)
+        try:
+            host, port = remotes.resolve_target(host, b.get("port"), CTX.port)
+            if self._public_blocked(b, host, port):
+                return
+        except remotes.RemoteError as e:
+            return self._send_json({"error": str(e)}, 400)
         self._send_json({"output": CTX.adb.connect(host, port)})
 
     def _api_disconnect(self):
@@ -164,8 +178,11 @@ class Handler(BaseHTTPRequestHandler):
         b = self._json_body()
         serial = b.get("serial", "")
         port = int(b.get("port", CTX.port))
+        # Checked before tcpip: that is the step that opens the port.
+        ip = CTX.adb.device_ip(serial)
+        if ip and self._public_blocked(b, ip, port):
+            return
         ok = CTX.adb.tcpip(serial, port)
-        ip = CTX.adb.device_ip(serial) if ok else None
         connected = ""
         if ok and ip:
             import time
@@ -385,7 +402,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
       </div>
       <div class="card">
         <div class="row">
-          <input type="text" id="connhost" placeholder="192.168.1.50 (ip to connect)">
+          <input type="text" id="connhost" placeholder="saved name, ip or host:port">
           <button class="btn" onclick="connectHost()">adb connect</button>
           <button class="btn ghost" onclick="enableTcpip()">Enable Wi-Fi (tcpip 5555) on selected USB device</button>
         </div>
@@ -439,6 +456,15 @@ let APPS=[];
 function dev(){return $('#device').value;}
 function toast(msg,kind){const t=$('#toast');t.textContent=msg;t.className='show '+(kind||'');setTimeout(()=>t.classList.remove('show'),4200);}
 async function api(path,opts){const r=await fetch(path,opts);const j=await r.json().catch(()=>({}));if(!r.ok||j.error){throw new Error(j.error||('HTTP '+r.status));}return j;}
+// POST JSON; if the server's public-IP guard objects, ask, then retry with consent.
+async function guardedPost(path,body){
+  const send=async b=>{const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});
+    return {r,j:await r.json().catch(()=>({}))};};
+  let {r,j}=await send(body);
+  if(j.needs_confirm){if(!confirm(j.error+'\n\nContinue anyway?'))throw new Error('cancelled');
+    ({r,j}=await send({...body,allow_public:true}));}
+  if(!r.ok||j.error)throw new Error(j.error||('HTTP '+r.status));
+  return j;}
 
 document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{
   document.querySelectorAll('nav button').forEach(x=>x.classList.remove('active'));
@@ -467,11 +493,11 @@ async function refreshDevices(){
   }catch(e){toast(e.message,'err');}
 }
 async function connectHost(){const host=$('#connhost').value.trim();if(!host)return;
-  try{const j=await api('/api/connect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({host})});
+  try{const j=await guardedPost('/api/connect',{host});
     toast(j.output,'ok');refreshDevices();}catch(e){toast(e.message,'err');}}
 async function disconnect(serial){try{const j=await api('/api/disconnect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({serial})});toast(j.output||'disconnected','ok');refreshDevices();}catch(e){toast(e.message,'err');}}
 async function enableTcpip(){const serial=dev();if(!serial)return toast('select a device','err');
-  toast('enabling tcpip...');try{const j=await api('/api/tcpip',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({serial})});
+  toast('enabling tcpip...');try{const j=await guardedPost('/api/tcpip',{serial});
     toast(j.ok?('Wi-Fi debugging enabled; '+(j.connected||('ip '+j.ip))):'tcpip failed',j.ok?'ok':'err');refreshDevices();}catch(e){toast(e.message,'err');}}
 async function scanNet(){const subnet=$('#subnet').value.trim();$('#scanout').innerHTML='<span class="spin"></span> scanning...';
   try{const j=await api('/api/scan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({subnet})});
@@ -479,7 +505,7 @@ async function scanNet(){const subnet=$('#subnet').value.trim();$('#scanout').in
     $('#scanout').innerHTML='<span class="spin"></span> found '+j.hosts.length+' host(s); connecting...';
     const results=[];
     for(const h of j.hosts){
-      try{const c=await api('/api/connect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({host:h})});results.push(c.output||(h+': connected'));}
+      try{const c=await guardedPost('/api/connect',{host:h});results.push(c.output||(h+': connected'));}
       catch(e){results.push(h+': '+e.message);}
     }
     $('#scanout').textContent='open :5555 -> '+j.hosts.join(', ');

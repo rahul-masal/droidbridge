@@ -89,7 +89,11 @@ class Adb:
         return r.returncode == 0
 
     def connect(self, host: str, port: int = ADB_PORT, timeout: int = 15) -> str:
-        r = self.run("connect", f"{host}:{port}", timeout=timeout)
+        target = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"  # bracket IPv6
+        try:
+            r = self.run("connect", target, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return f"timed out connecting to {target}"
         return (r.stdout + r.stderr).strip()
 
     def disconnect(self, target: str = "") -> str:

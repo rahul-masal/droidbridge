@@ -8,7 +8,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import acquire, apps as apps_mod
+from . import acquire, apps as apps_mod, remotes
 from .core import ADB_PORT, Adb
 from .mirror import launch_scrcpy
 from .scan import default_subnet, scan_subnet
@@ -60,6 +60,23 @@ def pick_serial(adb: Adb, requested: str = "", prefer_wireless: bool = False) ->
     die(f"multiple devices connected; pass --serial. Online:\n{listing}")
 
 
+def confirm_public(host: str, port: int, allow: bool = False) -> bool:
+    """Public-IP guard: True if it is OK to connect. Asks before a public address."""
+    if allow:
+        return True
+    warning = remotes.public_warning(host, port)
+    if not warning:
+        return True
+    warn(warning)
+    try:
+        ans = input("Connect anyway? [y/N] ").strip().lower()
+    except EOFError:
+        print()
+        warn("no answer available; pass --allow-public to connect without asking")
+        return False
+    return ans in ("y", "yes")
+
+
 def print_devices(adb: Adb) -> None:
     devs = adb.devices()
     if not devs:
@@ -85,13 +102,42 @@ def cmd_devices(args):
 
 
 def cmd_connect(args):
+    host, port = remotes.resolve_target(args.host, args.port)
+    if not confirm_public(host, port, args.allow_public):
+        die("not connected")
     t = bootstrap(need_scrcpy=False)
-    log(t.adb.connect(args.host, args.port))
+    log(t.adb.connect(host, port))
 
 
 def cmd_disconnect(args):
+    serial = args.serial or ""
+    saved = remotes.load_remotes().get(serial.lower()) if serial else None
+    if saved:
+        serial = remotes.format_target(*saved)
     t = bootstrap(need_scrcpy=False)
-    log(t.adb.disconnect(args.serial or ""))
+    log(t.adb.disconnect(serial))
+
+
+def cmd_remote_add(args):
+    host, port = remotes.add_remote(args.name, args.target, args.port, args.force)
+    log(f"saved {args.name.lower()} -> {remotes.format_target(host, port)}")
+
+
+def cmd_remote_list(args):
+    saved = remotes.load_remotes()
+    if not saved:
+        print("  (no saved remotes)")
+    for name, target in sorted(saved.items()):
+        print(f"  {name:20} {remotes.format_target(*target)}")
+
+
+def cmd_remote_remove(args):
+    remotes.remove_remote(args.name)
+    log(f"removed {args.name.lower()}")
+
+
+def cmd_remote_help(args):
+    print(remotes.help_text(args.topic))
 
 
 def cmd_scan(args):
@@ -103,6 +149,8 @@ def cmd_scan(args):
     log(f"hosts with tcp/{args.port} open: {hosts or '(none)'}")
     if args.connect:
         for h in hosts:
+            if not confirm_public(h, args.port, args.allow_public):
+                continue
             log(t.adb.connect(h, args.port))
 
 
@@ -168,6 +216,10 @@ def cmd_auto(args):
         if not ip:
             warn(f"{d.serial}: no Wi-Fi IP found; leaving on USB")
             continue
+        # Checked before tcpip: that is the step that opens the port.
+        if not confirm_public(ip, args.port, args.allow_public):
+            warn(f"{d.serial}: leaving on USB")
+            continue
         log(f"{d.serial}: enabling adb tcpip {args.port}")
         if not adb.tcpip(d.serial, args.port):
             warn(f"{d.serial}: 'adb tcpip' failed")
@@ -189,6 +241,8 @@ def cmd_auto(args):
                         ans = "n"
                     if ans not in ("y", "yes"):
                         continue
+                if not confirm_public(host, args.port, args.allow_public):
+                    continue
                 log(f"{host}: {adb.connect(host, args.port)}")
 
     log("current devices:")
@@ -229,19 +283,40 @@ def build_parser():
     sp = sub.add_parser("devices", help="list adb devices")
     sp.set_defaults(func=cmd_devices)
 
-    sp = sub.add_parser("connect", help="adb connect to host[:5555]")
-    sp.add_argument("host")
-    sp.add_argument("--port", type=int, default=ADB_PORT)
+    sp = sub.add_parser("connect", help="adb connect to a saved remote or host[:port]")
+    sp.add_argument("host", help="saved remote name, HOST, HOST:PORT or [IPv6]:PORT")
+    sp.add_argument("--port", type=int, help=f"port (default: the saved one, or {ADB_PORT})")
+    _add_allow_public(sp)
     sp.set_defaults(func=cmd_connect)
 
-    sp = sub.add_parser("disconnect", help="adb disconnect [serial] (all if omitted)")
+    sp = sub.add_parser("disconnect", help="adb disconnect [serial or saved remote] (all if omitted)")
     sp.add_argument("serial", nargs="?")
     sp.set_defaults(func=cmd_disconnect)
+
+    sp = sub.add_parser("remote", help="manage saved remotes (add / list / remove)")
+    rsub = sp.add_subparsers(dest="remote_cmd", metavar="{add,list,remove}")
+    rsub.required = True
+    rp = rsub.add_parser("add", help="save an address under a name")
+    rp.add_argument("name")
+    rp.add_argument("target", help="HOST, HOST:PORT or [IPv6]:PORT")
+    rp.add_argument("--port", type=int, help=f"port (default: {ADB_PORT})")
+    rp.add_argument("--force", action="store_true", help="replace an existing remote")
+    rp.set_defaults(func=cmd_remote_add)
+    rp = rsub.add_parser("list", help="show saved remotes")
+    rp.set_defaults(func=cmd_remote_list)
+    rp = rsub.add_parser("remove", help="delete a saved remote")
+    rp.add_argument("name")
+    rp.set_defaults(func=cmd_remote_remove)
+
+    sp = sub.add_parser("remote-help", help="how to reach a device safely over a VPN")
+    sp.add_argument("topic", nargs="?", choices=["tailscale", "wireguard"])
+    sp.set_defaults(func=cmd_remote_help)
 
     sp = sub.add_parser("scan", help="scan the local subnet for hosts on tcp/5555")
     sp.add_argument("--subnet")
     sp.add_argument("--port", type=int, default=ADB_PORT)
     sp.add_argument("--connect", action="store_true", help="adb connect to every host found")
+    _add_allow_public(sp)
     sp.set_defaults(func=cmd_scan)
 
     sp = sub.add_parser("mirror", help="launch scrcpy for a device")
@@ -277,7 +352,13 @@ def build_parser():
     return p
 
 
+def _add_allow_public(sp):
+    sp.add_argument("--allow-public", action="store_true",
+                    help="connect to public internet addresses without asking")
+
+
 def _add_auto_args(sp):
+    _add_allow_public(sp)
     sp.add_argument("--scan", action="store_true")
     sp.add_argument("--subnet")
     sp.add_argument("--allow")
@@ -292,7 +373,7 @@ def main(argv=None):
     parser = build_parser()
     # default to 'auto' when no subcommand is given
     known = {"setup", "devices", "connect", "disconnect", "scan", "mirror",
-             "apps", "install", "uninstall", "web", "auto", "-h", "--help", "--version"}
+             "apps", "install", "uninstall", "web", "auto", "remote", "remote-help", "-h", "--help", "--version"}
     if not argv or argv[0] not in known:
         argv = ["auto"] + argv
     args = parser.parse_args(argv)
@@ -301,6 +382,8 @@ def main(argv=None):
         return
     try:
         args.func(args)
+    except remotes.RemoteError as e:
+        die(str(e))
     except KeyboardInterrupt:
         print()
         sys.exit(130)

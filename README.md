@@ -164,9 +164,12 @@ Run `droidbridge <command> -h` for the flags of any single command.
 | `setup` | Download adb + scrcpy and add them to `PATH`. |
 | *(no command)* / `auto` | USB → enable Wi-Fi debugging → mirror. The default. |
 | `devices` | List adb devices with model / state / link type (USB or Wi-Fi). |
-| `connect HOST [--port]` | `adb connect HOST:5555` (any host/port). |
-| `disconnect [SERIAL]` | Disconnect one device, or all if omitted. |
-| `scan [--subnet] [--port] [--connect]` | Scan the local subnet for open `:5555`. |
+| `connect TARGET [--port] [--allow-public]` | Connect to a saved remote, `HOST`, `HOST:PORT` or `[IPv6]:PORT` (default port `5555`). |
+| `disconnect [SERIAL]` | Disconnect one device or saved remote, or all if omitted. |
+| `remote add NAME TARGET [--port] [--force]` | Save an address under a name. |
+| `remote list` / `remote remove NAME` | Show or delete saved remotes. |
+| `remote-help [tailscale\|wireguard]` | Print VPN setup steps. |
+| `scan [--subnet] [--port] [--connect] [--allow-public]` | Scan the local subnet for open `:5555`. |
 | `mirror [--serial]` | Launch scrcpy (prefers the wireless device). |
 | `apps [--serial] [--system]` | List installed packages. |
 | `install APK... [--serial]` | Install an APK, a bundle, or split APKs together. |
@@ -192,7 +195,7 @@ droidbridge auto --scan --no-mirror
 
 # Connect to a device that's already in wireless-debugging mode
 droidbridge connect 192.168.1.50
-droidbridge connect 192.168.1.50 --port 5555
+droidbridge connect 192.168.1.50:5556
 
 # Mirror a specific device
 droidbridge mirror --serial 192.168.1.50:5555
@@ -225,6 +228,7 @@ droidbridge disconnect
 | `--subnet CIDR` | Scan this network instead of the auto-detected one. |
 | `--allow ip,ip` | Only connect to these IPs from the scan results. |
 | `--yes` | Don't prompt before connecting to scanned hosts (own devices only). |
+| `--allow-public` | Don't ask before using a public internet address (`--yes` does not cover this). |
 | `--no-mirror` | Set up connectivity but don't launch scrcpy. |
 | `--no-path-setup` | Don't modify your `PATH`. |
 | `--port N` | Use a wireless debugging port other than `5555`. |
@@ -248,7 +252,7 @@ Useful flags:
 
 **Tabs:**
 
-- **Devices** — connect to an IP, scan the network, enable Wi-Fi debugging on a
+- **Devices** — connect to a saved remote or `host:port`, scan the network, enable Wi-Fi debugging on a
   selected USB device, disconnect, and launch mirroring.
 - **Files** — navigate the device filesystem, download files, and preview images.
 - **Gallery** — photo thumbnails pulled on demand from DCIM / Pictures / Download
@@ -273,8 +277,24 @@ droidbridge connect 192.168.1.50
 
 # Any reachable address/port (e.g. a VPN address, or a forwarded port)
 droidbridge connect 100.100.20.30            # a private VPN address
-droidbridge connect myphone.example.net --port 47021
+droidbridge connect myphone.example.net:47021
+
+# Save an address once, then use its name
+droidbridge remote add phone 100.100.20.30
+droidbridge connect phone
+droidbridge disconnect phone
 ```
+
+Saved remotes live in `%APPDATA%\droidbridge\remotes.json` on Windows and
+`~/.config/droidbridge/remotes.json` elsewhere (`XDG_CONFIG_HOME` is respected;
+`DROIDBRIDGE_CONFIG_DIR` overrides both).
+
+**Public-IP guard.** Before connecting to a public internet address, or to a
+hostname that resolves to one, DroidBridge warns and asks for confirmation. This
+covers `connect`, `scan --connect`, the `auto` flow and the web panel. With no
+terminal to answer, it refuses. Pass `--allow-public` to skip the question. LAN
+addresses and Tailscale's `100.64.0.0/10` range don't trigger it. The guard is a
+safety net against mistakes; it does not secure the connection.
 
 **Before you expose a device beyond your LAN, understand the trade-offs:**
 
@@ -287,12 +307,9 @@ droidbridge connect myphone.example.net --port 47021
 - **A private VPN (e.g. Tailscale / WireGuard) is the safer way to reach a
   device from anywhere** — each endpoint gets a stable private address, nothing
   is exposed publicly, and the tunnel is encrypted. With one running, you just
-  `droidbridge connect <vpn-address>`.
+  `droidbridge connect <vpn-address>`. Run `droidbridge remote-help` for setup steps.
 - **The port closes on reboot.** `adb tcpip` lasts until the device reboots or
   you run `adb usb`; after a reboot you normally need USB once to re-enable it.
-
-Saved "remotes", automatic reconnect, and a public-IP guard are planned in a
-future version; for now, use `connect` with the address your tunnel gives you.
 
 ---
 
@@ -394,6 +411,7 @@ droidbridge/              package
   acquire.py              scrcpy / platform-tools download, PATH setup
   core.py                 Adb wrapper (devices, shell, files)
   apps.py                 install / uninstall / list
+  remotes.py              saved remotes, address parsing, public-IP guard
   scan.py                 subnet discovery
   mirror.py               scrcpy launcher
   webui.py                http.server web UI (embedded frontend)
@@ -403,6 +421,7 @@ droidbridge.cmd           cmd launcher (Windows)
 droidbridge.ps1           PowerShell launcher (Windows)
 droidbridge.spec          PyInstaller build spec
 build.sh / build.ps1      one-shot executable builds
+tests/                    unit tests (python -m unittest discover -s tests)
 ```
 
 ---
