@@ -28,6 +28,14 @@ def default_subnet():
     return ipaddress.ip_network(f"{ip}/24", strict=False)
 
 
+def parse_subnet(text: str):
+    """Parse a user-supplied subnet; ValueError if it is invalid or unscannable."""
+    net = ipaddress.ip_network(text.strip(), strict=False)
+    if net.version == 6 and net.num_addresses > 65536:
+        raise ValueError(f"{net} is too large to scan; use /112 or smaller")
+    return net
+
+
 def port_open(host: str, port: int, timeout: float = 0.4) -> bool:
     try:
         with socket.create_connection((host, port), timeout=timeout):
@@ -46,5 +54,5 @@ def scan_subnet(net, port: int = ADB_PORT, quiet: bool = False):
         for fut in concurrent.futures.as_completed(futures):
             if fut.result():
                 found.append(futures[fut])
-    found.sort(key=lambda x: tuple(int(o) for o in x.split(".")))
+    found.sort(key=lambda x: ipaddress.ip_address(x))
     return found

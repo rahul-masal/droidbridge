@@ -41,9 +41,9 @@ droidbridge mirror             scrcpy screen mirroring
 
 ## What it does
 
-- **Zero manual setup.** Downloads and **checksum-verifies scrcpy v5.2** and
-  Google's official **platform-tools (adb)** for your OS/architecture, then adds
-  them to your `PATH`.
+- **Zero manual setup.** Downloads **scrcpy v5.2** (checksum-verified) and,
+  if no adb is available, Google's official **platform-tools** (over HTTPS;
+  incomplete downloads are rejected), then adds them to your `PATH`.
 - **USB → wireless.** Enables `adb tcpip 5555`, reads the device's Wi-Fi IP, and
   connects — so you can unplug the cable and keep working.
 - **Network discovery.** Scans your local subnet for hosts exposing adb on
@@ -172,8 +172,8 @@ Run `droidbridge <command> -h` for the flags of any single command.
 | `scan [--subnet] [--port] [--connect] [--yes] [--allow-public]` | Scan the local subnet for open `:5555`. `--connect` asks before each host; `--yes` skips that. |
 | `mirror [--serial]` | Launch scrcpy (prefers the wireless device). |
 | `apps [--serial] [--system]` | List installed packages. |
-| `install APK... [--serial]` | Install an APK, a bundle, or split APKs together. |
-| `uninstall PKG... [--serial]` | Uninstall one or more packages. |
+| `install APK... [--serial]` | Install an APK, a bundle, or split APKs together. Installs nothing if a file is missing; exits 1 on failure. |
+| `uninstall PKG... [--serial]` | Uninstall one or more packages. Exits 1 if any fails. |
 | `web [--host] [--port] [--adb-port] [--no-browser]` | Launch the web control panel. |
 
 > When exactly **one** device is connected, `--serial` is optional everywhere.

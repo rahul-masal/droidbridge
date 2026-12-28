@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import ipaddress
 import sys
 import time
 from pathlib import Path
@@ -11,7 +10,7 @@ from pathlib import Path
 from . import acquire, apps as apps_mod, remotes
 from .core import ADB_PORT, Adb
 from .mirror import launch_scrcpy
-from .scan import default_subnet, scan_subnet
+from .scan import default_subnet, parse_subnet, scan_subnet
 from .util import die, log, warn
 
 try:  # package execution vs. frozen
@@ -58,6 +57,14 @@ def pick_serial(adb: Adb, requested: str = "", prefer_wireless: bool = False) ->
         return online[0].serial
     listing = "\n".join(f"  {d.serial}  ({d.state})" for d in online)
     die(f"multiple devices connected; pass --serial. Online:\n{listing}")
+
+
+def scan_target(subnet):
+    """The network to scan: --subnet if given, else the local /24 (None if unknown)."""
+    try:
+        return parse_subnet(subnet) if subnet else default_subnet()
+    except ValueError as e:
+        die(f"invalid --subnet: {e}")
 
 
 def confirm_scanned(host: str, port: int, assume_yes: bool = False) -> bool:
@@ -154,10 +161,10 @@ def cmd_remote_help(args):
 
 
 def cmd_scan(args):
-    t = bootstrap(need_scrcpy=False)
-    net = ipaddress.ip_network(args.subnet, strict=False) if args.subnet else default_subnet()
+    net = scan_target(args.subnet)
     if not net:
         die("could not determine local subnet; pass --subnet")
+    t = bootstrap(need_scrcpy=False)
     hosts = scan_subnet(net, args.port)
     log(f"hosts with tcp/{args.port} open: {hosts or '(none)'}")
     if args.connect:
@@ -183,26 +190,30 @@ def cmd_apps(args):
 
 
 def cmd_install(args):
+    # All or nothing: installing the splits that do exist gives a broken app.
+    missing = [a for a in args.apk if not Path(a).is_file()]
+    if missing:
+        die("nothing installed; not found: " + ", ".join(missing))
     t = bootstrap(need_scrcpy=False)
     serial = pick_serial(t.adb, args.serial)
-    missing = [a for a in args.apk if not Path(a).exists()]
-    for m in missing:
-        warn(f"not found: {m}")
-    paths = [a for a in args.apk if Path(a).exists()]
-    if not paths:
-        return
     # Multiple files are treated as split APKs of one app; a single .xapk/.apks/
     # .apkm bundle is expanded automatically. Use `install-multiple` under the hood.
-    ok, out = apps_mod.install_smart(t.adb, serial, paths)
+    ok, out = apps_mod.install_smart(t.adb, serial, args.apk)
+    if not ok:
+        die(out or "install failed")
     log(out)
 
 
 def cmd_uninstall(args):
     t = bootstrap(need_scrcpy=False)
     serial = pick_serial(t.adb, args.serial)
+    failed = False
     for pkg in args.package:
         ok, out = apps_mod.uninstall(t.adb, serial, pkg)
-        log(f"{pkg}: {out}")
+        (log if ok else warn)(f"{pkg}: {out}")
+        failed = failed or not ok
+    if failed:
+        sys.exit(1)
 
 
 def cmd_web(args):
@@ -214,6 +225,7 @@ def cmd_web(args):
 
 def cmd_auto(args):
     """USB -> enable wireless -> (optional scan) -> mirror. The original flow."""
+    net = scan_target(args.subnet) if args.scan else None
     t = bootstrap(need_scrcpy=not args.no_mirror, path_setup=not args.no_path_setup)
     adb = t.adb
 
@@ -242,7 +254,6 @@ def cmd_auto(args):
         log(f"{d.serial}: {adb.connect(ip, args.port)}")
 
     if args.scan:
-        net = ipaddress.ip_network(args.subnet, strict=False) if args.subnet else default_subnet()
         if net:
             allow = {x.strip() for x in args.allow.split(",")} if args.allow else None
             for host in scan_subnet(net, args.port):
@@ -378,6 +389,9 @@ def _add_auto_args(sp):
 
 
 def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):  # device text may not fit the locale codec
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
     argv = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
     # default to 'auto' when no subcommand is given

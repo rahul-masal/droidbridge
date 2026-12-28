@@ -30,12 +30,10 @@ class Adb:
 
     # -- low level ---------------------------------------------------------- #
     def run(self, *args: str, timeout: int = 30, binary: bool = False) -> subprocess.CompletedProcess:
-        return subprocess.run(
-            [self.adb, *args],
-            capture_output=True,
-            text=not binary,
-            timeout=timeout,
-        )
+        # adb and Android speak UTF-8; the locale codec (cp1252 on Windows before
+        # Python 3.15) fails on many file names.
+        text = {} if binary else {"encoding": "utf-8", "errors": "replace"}
+        return subprocess.run([self.adb, *args], capture_output=True, timeout=timeout, **text)
 
     def start_server(self) -> None:
         try:
@@ -118,6 +116,15 @@ class Adb:
             entries.append({"name": name[:-1] if is_dir else name, "is_dir": is_dir})
         entries.sort(key=lambda e: (not e["is_dir"], e["name"].lower()))
         return entries, None
+
+    def read_error(self, serial: str, path: str):
+        """Why `path` can't be read as a file, or None if it can. Needed because
+        exec-out reports neither the exit code nor errors separately."""
+        q = shlex.quote(path)
+        r = self.run("-s", serial, "shell", f"test -f {q} && test -r {q}", timeout=15)
+        if r.returncode == 0:
+            return None
+        return r.stderr.strip() or f"cannot read {path}: missing, not a file, or no permission"
 
     def file_size(self, serial: str, path: str):
         q = shlex.quote(path)
