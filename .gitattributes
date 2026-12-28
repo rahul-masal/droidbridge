@@ -1,0 +1,7 @@
+# Normalize line endings. Keep shell scripts and the bash launcher LF so they
+# run on Linux/macOS even when committed from Windows.
+* text=auto
+*.sh text eol=lf
+*.py text eol=lf
+*.ps1 text eol=crlf
+*.cmd text eol=crlf

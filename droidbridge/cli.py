@@ -1,0 +1,310 @@
+"""Command-line interface for droidbridge."""
+
+from __future__ import annotations
+
+import argparse
+import ipaddress
+import sys
+import time
+from pathlib import Path
+
+from . import acquire, apps as apps_mod
+from .core import ADB_PORT, Adb
+from .mirror import launch_scrcpy
+from .scan import default_subnet, scan_subnet
+from .util import die, log, warn
+
+try:  # package execution vs. frozen
+    from . import __version__
+except Exception:  # noqa: BLE001
+    __version__ = "1.0.0"
+
+
+class Tooling:
+    def __init__(self, adb: Adb, scrcpy_home, scrcpy_path, env):
+        self.adb = adb
+        self.scrcpy_home = scrcpy_home
+        self.scrcpy_path = scrcpy_path
+        self.env = env
+
+
+def bootstrap(need_scrcpy: bool, path_setup: bool = False) -> Tooling:
+    scrcpy_home = acquire.ensure_scrcpy() if need_scrcpy else None
+    adb_path = acquire.find_adb(scrcpy_home)
+    scrcpy_path = acquire.find_scrcpy(scrcpy_home) if need_scrcpy else None
+    env = acquire.child_env(adb_path, scrcpy_home)
+    adb = Adb(adb_path)
+    adb.start_server()
+    log(f"using adb: {adb_path}")
+    if path_setup:
+        dirs = [str(Path(adb_path).parent)]
+        if scrcpy_home:
+            dirs.append(str(scrcpy_home))
+        acquire.setup_persistent_path(dirs)
+    return Tooling(adb, scrcpy_home, scrcpy_path, env)
+
+
+def pick_serial(adb: Adb, requested: str = "", prefer_wireless: bool = False) -> str:
+    if requested:
+        return requested
+    online = [d for d in adb.devices() if d.online]
+    if not online:
+        die("no authorized devices connected")
+    if prefer_wireless:
+        wl = [d for d in online if d.is_wireless]
+        if wl:
+            return wl[0].serial
+    if len(online) == 1:
+        return online[0].serial
+    listing = "\n".join(f"  {d.serial}  ({d.state})" for d in online)
+    die(f"multiple devices connected; pass --serial. Online:\n{listing}")
+
+
+def print_devices(adb: Adb) -> None:
+    devs = adb.devices()
+    if not devs:
+        print("  (no devices)")
+        return
+    for d in devs:
+        extra = f"  {adb.model(d.serial)}" if d.online else ""
+        link = "Wi-Fi" if d.is_wireless else "USB"
+        print(f"  {d.serial:26} {d.state:14} {link}{extra}")
+
+
+# --------------------------------------------------------------------------- #
+# commands
+# --------------------------------------------------------------------------- #
+def cmd_setup(args):
+    bootstrap(need_scrcpy=True, path_setup=not args.no_path_setup)
+    log("setup complete.")
+
+
+def cmd_devices(args):
+    t = bootstrap(need_scrcpy=False)
+    print_devices(t.adb)
+
+
+def cmd_connect(args):
+    t = bootstrap(need_scrcpy=False)
+    log(t.adb.connect(args.host, args.port))
+
+
+def cmd_disconnect(args):
+    t = bootstrap(need_scrcpy=False)
+    log(t.adb.disconnect(args.serial or ""))
+
+
+def cmd_scan(args):
+    t = bootstrap(need_scrcpy=False)
+    net = ipaddress.ip_network(args.subnet, strict=False) if args.subnet else default_subnet()
+    if not net:
+        die("could not determine local subnet; pass --subnet")
+    hosts = scan_subnet(net, args.port)
+    log(f"hosts with tcp/{args.port} open: {hosts or '(none)'}")
+    if args.connect:
+        for h in hosts:
+            log(t.adb.connect(h, args.port))
+
+
+def cmd_mirror(args):
+    t = bootstrap(need_scrcpy=True)
+    serial = pick_serial(t.adb, args.serial, prefer_wireless=True)
+    launch_scrcpy(t.scrcpy_path, serial, t.env)
+    log(f"scrcpy launched for {serial}")
+
+
+def cmd_apps(args):
+    t = bootstrap(need_scrcpy=False)
+    serial = pick_serial(t.adb, args.serial)
+    for p in apps_mod.list_packages(t.adb, serial, args.system):
+        print(f"  {p}")
+
+
+def cmd_install(args):
+    t = bootstrap(need_scrcpy=False)
+    serial = pick_serial(t.adb, args.serial)
+    missing = [a for a in args.apk if not Path(a).exists()]
+    for m in missing:
+        warn(f"not found: {m}")
+    paths = [a for a in args.apk if Path(a).exists()]
+    if not paths:
+        return
+    # Multiple files are treated as split APKs of one app; a single .xapk/.apks/
+    # .apkm bundle is expanded automatically. Use `install-multiple` under the hood.
+    ok, out = apps_mod.install_smart(t.adb, serial, paths)
+    log(out)
+
+
+def cmd_uninstall(args):
+    t = bootstrap(need_scrcpy=False)
+    serial = pick_serial(t.adb, args.serial)
+    for pkg in args.package:
+        ok, out = apps_mod.uninstall(t.adb, serial, pkg)
+        log(f"{pkg}: {out}")
+
+
+def cmd_web(args):
+    from . import webui
+    t = bootstrap(need_scrcpy=True, path_setup=False)
+    webui.serve(t.adb, t.scrcpy_path, t.env, host=args.host, port=args.port,
+                adb_port=args.adb_port, open_browser=not args.no_browser)
+
+
+def cmd_auto(args):
+    """USB -> enable wireless -> (optional scan) -> mirror. The original flow."""
+    t = bootstrap(need_scrcpy=not args.no_mirror, path_setup=not args.no_path_setup)
+    adb = t.adb
+
+    for d in adb.devices():
+        if d.is_wireless:
+            continue
+        if d.state == "unauthorized":
+            warn(f"{d.serial}: UNAUTHORIZED — accept the 'Allow USB debugging' prompt, then re-run.")
+            continue
+        if not d.online:
+            continue
+        log(f"USB device {d.serial} ({adb.model(d.serial)}) authorized")
+        ip = adb.device_ip(d.serial)
+        if not ip:
+            warn(f"{d.serial}: no Wi-Fi IP found; leaving on USB")
+            continue
+        log(f"{d.serial}: enabling adb tcpip {args.port}")
+        if not adb.tcpip(d.serial, args.port):
+            warn(f"{d.serial}: 'adb tcpip' failed")
+            continue
+        time.sleep(2)
+        log(f"{d.serial}: {adb.connect(ip, args.port)}")
+
+    if args.scan:
+        net = ipaddress.ip_network(args.subnet, strict=False) if args.subnet else default_subnet()
+        if net:
+            allow = {x.strip() for x in args.allow.split(",")} if args.allow else None
+            for host in scan_subnet(net, args.port):
+                if allow is not None and host not in allow:
+                    continue
+                if not args.yes:
+                    try:
+                        ans = input(f"Connect to {host}:{args.port}? (own/authorized only) [y/N] ").strip().lower()
+                    except EOFError:
+                        ans = "n"
+                    if ans not in ("y", "yes"):
+                        continue
+                log(f"{host}: {adb.connect(host, args.port)}")
+
+    log("current devices:")
+    online = [d for d in adb.devices() if d.online]
+    for d in adb.devices():
+        print(f"  {d.serial:26} {d.state}")
+
+    if args.no_mirror:
+        return
+    serials = [d.serial for d in online]
+    wireless = [s for s in serials if ":" in s]
+    if wireless:
+        dropped = [s for s in serials if ":" not in s]
+        if dropped:
+            log(f"preferring wireless; not mirroring USB serial(s): {', '.join(dropped)}")
+        serials = wireless
+    if not serials:
+        warn("no authorized devices to mirror")
+        return
+    procs = [launch_scrcpy(t.scrcpy_path, s, t.env) for s in serials]
+    log(f"launched {len(procs)} scrcpy window(s)")
+
+
+# --------------------------------------------------------------------------- #
+# parser
+# --------------------------------------------------------------------------- #
+def build_parser():
+    p = argparse.ArgumentParser(
+        prog="droidbridge",
+        description="Cross-platform ADB + scrcpy toolkit for your own Android test devices.")
+    p.add_argument("--version", action="version", version=f"droidbridge {__version__}")
+    sub = p.add_subparsers(dest="cmd")
+
+    sp = sub.add_parser("setup", help="install adb + scrcpy and add them to PATH")
+    sp.add_argument("--no-path-setup", action="store_true")
+    sp.set_defaults(func=cmd_setup)
+
+    sp = sub.add_parser("devices", help="list adb devices")
+    sp.set_defaults(func=cmd_devices)
+
+    sp = sub.add_parser("connect", help="adb connect to host[:5555]")
+    sp.add_argument("host")
+    sp.add_argument("--port", type=int, default=ADB_PORT)
+    sp.set_defaults(func=cmd_connect)
+
+    sp = sub.add_parser("disconnect", help="adb disconnect [serial] (all if omitted)")
+    sp.add_argument("serial", nargs="?")
+    sp.set_defaults(func=cmd_disconnect)
+
+    sp = sub.add_parser("scan", help="scan the local subnet for hosts on tcp/5555")
+    sp.add_argument("--subnet")
+    sp.add_argument("--port", type=int, default=ADB_PORT)
+    sp.add_argument("--connect", action="store_true", help="adb connect to every host found")
+    sp.set_defaults(func=cmd_scan)
+
+    sp = sub.add_parser("mirror", help="launch scrcpy for a device")
+    sp.add_argument("--serial")
+    sp.set_defaults(func=cmd_mirror)
+
+    sp = sub.add_parser("apps", help="list installed packages")
+    sp.add_argument("--serial")
+    sp.add_argument("--system", action="store_true", help="include system apps")
+    sp.set_defaults(func=cmd_apps)
+
+    sp = sub.add_parser("install", help="install an APK, a bundle (.xapk/.apks/.apkm), or several split APKs")
+    sp.add_argument("apk", nargs="+", help="one .apk, one bundle file, or all split .apk parts together")
+    sp.add_argument("--serial")
+    sp.set_defaults(func=cmd_install)
+
+    sp = sub.add_parser("uninstall", help="uninstall one or more packages")
+    sp.add_argument("package", nargs="+")
+    sp.add_argument("--serial")
+    sp.set_defaults(func=cmd_uninstall)
+
+    sp = sub.add_parser("web", help="launch the local web control panel")
+    sp.add_argument("--host", default="127.0.0.1")
+    sp.add_argument("--port", type=int, default=8765)
+    sp.add_argument("--adb-port", type=int, default=ADB_PORT)
+    sp.add_argument("--no-browser", action="store_true")
+    sp.set_defaults(func=cmd_web)
+
+    sp = sub.add_parser("auto", help="USB -> wireless -> mirror (default)")
+    _add_auto_args(sp)
+    sp.set_defaults(func=cmd_auto)
+
+    return p
+
+
+def _add_auto_args(sp):
+    sp.add_argument("--scan", action="store_true")
+    sp.add_argument("--subnet")
+    sp.add_argument("--allow")
+    sp.add_argument("--yes", action="store_true")
+    sp.add_argument("--no-mirror", action="store_true")
+    sp.add_argument("--no-path-setup", action="store_true")
+    sp.add_argument("--port", type=int, default=ADB_PORT)
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    parser = build_parser()
+    # default to 'auto' when no subcommand is given
+    known = {"setup", "devices", "connect", "disconnect", "scan", "mirror",
+             "apps", "install", "uninstall", "web", "auto", "-h", "--help", "--version"}
+    if not argv or argv[0] not in known:
+        argv = ["auto"] + argv
+    args = parser.parse_args(argv)
+    if not getattr(args, "func", None):
+        parser.print_help()
+        return
+    try:
+        args.func(args)
+    except KeyboardInterrupt:
+        print()
+        sys.exit(130)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,26 @@
+# Downloaded tools (scrcpy + platform-tools) — fetched automatically at runtime
+vendor/
+
+# PyInstaller build output
+build/
+dist/
+*.spec.bak
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+
+# Logs / scratch
+*.log
+scrcpy_launch.log
+web_test*.log
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
