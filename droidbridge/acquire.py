@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import os
 import platform
 import re
@@ -58,8 +59,29 @@ def vendor_dir() -> Path:
 def _download(url: str, dest: Path) -> None:
     log(f"downloading {url}")
     req = urllib.request.Request(url, headers={"User-Agent": "droidbridge"})
-    with urllib.request.urlopen(req, timeout=120) as r, open(dest, "wb") as f:
-        shutil.copyfileobj(r, f)
+    # Only a complete download gets the final name, so an interrupted one is
+    # never mistaken for the real archive on the next run.
+    part = dest.with_name(dest.name + ".part")
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r, open(part, "wb") as f:
+            shutil.copyfileobj(r, f)
+            want = r.headers.get("Content-Length")
+            if want and f.tell() != int(want):
+                raise OSError(f"connection closed after {f.tell()} of {want} bytes")
+        os.replace(part, dest)
+    except (OSError, http.client.HTTPException) as e:
+        die(f"download failed: {e}")
+    finally:
+        part.unlink(missing_ok=True)
+
+
+def _fetch(url: str, archive: Path) -> None:
+    """Download `archive` unless a usable copy is already there."""
+    if archive.suffix == ".zip" and archive.exists() and not zipfile.is_zipfile(archive):
+        warn(f"{archive.name} is incomplete or damaged; downloading it again")
+        archive.unlink()
+    if not archive.exists():
+        _download(url, archive)
 
 
 def _sha256(path: Path) -> str:
@@ -151,8 +173,7 @@ def ensure_scrcpy():
 
     vendor_dir().mkdir(parents=True, exist_ok=True)
     archive = vendor_dir() / asset
-    if not archive.exists():
-        _download(f"{RELEASE_BASE}/{asset}", archive)
+    _fetch(f"{RELEASE_BASE}/{asset}", archive)
 
     want = _expected_sha(asset)
     if want:
@@ -201,8 +222,7 @@ def ensure_platform_tools():
 
     vendor_dir().mkdir(parents=True, exist_ok=True)
     archive = vendor_dir() / asset
-    if not archive.exists():
-        _download(f"{PT_BASE}/{asset}", archive)
+    _fetch(f"{PT_BASE}/{asset}", archive)
 
     log("extracting platform-tools")
     _extract_zip(archive, vendor_dir(), strip_root=False)  # zip already roots at platform-tools/

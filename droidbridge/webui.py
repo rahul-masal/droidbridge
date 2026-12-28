@@ -9,18 +9,19 @@ import json
 import mimetypes
 import os
 import shutil
+import socket
 import tempfile
 import threading
 import webbrowser
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
-from . import apps as apps_mod
+from . import apps as apps_mod, remotes
 from .core import ADB_PORT, Adb
-from .mirror import launch_scrcpy
-from .scan import default_subnet, scan_subnet
-from .util import log
+from .mirror import launch_scrcpy, start_error
+from .scan import default_subnet, parse_subnet, scan_subnet
+from .util import die, is_windows, log
 
 GALLERY_DIRS = ["/sdcard/DCIM", "/sdcard/Pictures", "/sdcard/Download", "/sdcard/Movies"]
 IMAGE_EXTS = ["jpg", "jpeg", "png", "gif", "webp", "bmp", "heic"]
@@ -32,10 +33,41 @@ class Context:
     scrcpy_path: str
     env: dict
     port: int = ADB_PORT
+    bind_host: str = "127.0.0.1"
 
 
 CTX: Context  # set by serve()
 STAGE = {}  # upload session id -> temp dir holding its parts
+
+
+def _trusted_host(header: str) -> bool:
+    """True if a Host header names this server by IP, localhost or --host."""
+    try:
+        name = urlparse(f"//{header}").hostname or ""
+        if name in ("localhost", CTX.bind_host.lower()):
+            return True
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        return False
+
+
+class PanelServer(ThreadingHTTPServer):
+    """Refuses a port that is in use. On Windows SO_REUSEADDR, the http.server
+    default, would let two servers share it silently."""
+    allow_reuse_address = not is_windows()
+    allow_reuse_port = False
+
+    def server_bind(self):
+        if is_windows():
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
+def _attachment(filename: str) -> str:
+    """Content-Disposition value; headers are Latin-1, so other names need RFC 6266."""
+    plain = "".join(c if " " <= c <= "~" and c not in '"\\' else "_" for c in filename)
+    return f"attachment; filename=\"{plain}\"; filename*=UTF-8''{quote(filename, safe='')}"
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -58,7 +90,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
         if filename:
-            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+            self.send_header("Content-Disposition", _attachment(filename))
         self.end_headers()
         self.wfile.write(data)
 
@@ -73,14 +105,35 @@ class Handler(BaseHTTPRequestHandler):
     def _query(self):
         return {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
 
+    def _reject_foreign(self) -> bool:
+        """Refuse requests that other websites make through the user's browser.
+
+        Host must be an IP literal, localhost or --host, which defeats DNS
+        rebinding (that needs a domain name). Browsers attach Origin to every
+        cross-site POST, so when present it must be this panel's own. Clients
+        that send no Origin, such as curl, are local programs, not websites."""
+        host = self.headers.get("Host", "")
+        origin = self.headers.get("Origin")
+        if (_trusted_host(host) and origin in (None, f"http://{host}")
+                and self.headers.get("Sec-Fetch-Site") != "cross-site"):
+            return False
+        # Drain a small body so closing the socket doesn't discard the reply.
+        self.rfile.read(min(max(int(self.headers.get("Content-Length") or 0), 0), 65536))
+        self._send_json({"error": "request blocked: it did not come from this panel"}, 403)
+        return True
+
     # -- GET ---------------------------------------------------------------- #
     def do_GET(self):
         path = urlparse(self.path).path
         try:
+            # "/" stays reachable from links on other sites; it holds no data.
+            if path != "/" and self._reject_foreign():
+                return
             if path == "/":
                 body = INDEX_HTML.encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("X-Frame-Options", "DENY")  # no clickjacking
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -108,6 +161,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = urlparse(self.path).path
         try:
+            if self._reject_foreign():
+                return
             if path == "/api/connect":
                 self._api_connect()
             elif path == "/api/disconnect":
@@ -134,6 +189,15 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"error": str(e)}, 500)
 
     # -- handlers ----------------------------------------------------------- #
+    def _public_blocked(self, body, host, port) -> bool:
+        """Public-IP guard: ask the browser to confirm; it retries with allow_public."""
+        if body.get("allow_public") is True:
+            return False
+        warning = remotes.public_warning(host, port)
+        if warning:
+            self._send_json({"error": warning, "needs_confirm": True}, 409)
+        return bool(warning)
+
     def _devices(self):
         out = []
         for d in CTX.adb.devices():
@@ -151,9 +215,14 @@ class Handler(BaseHTTPRequestHandler):
     def _api_connect(self):
         b = self._json_body()
         host = b.get("host", "").strip()
-        port = int(b.get("port", CTX.port))
         if not host:
             return self._send_json({"error": "host required"}, 400)
+        try:
+            host, port = remotes.resolve_target(host, b.get("port"), CTX.port)
+            if self._public_blocked(b, host, port):
+                return
+        except remotes.RemoteError as e:
+            return self._send_json({"error": str(e)}, 400)
         self._send_json({"output": CTX.adb.connect(host, port)})
 
     def _api_disconnect(self):
@@ -164,19 +233,26 @@ class Handler(BaseHTTPRequestHandler):
         b = self._json_body()
         serial = b.get("serial", "")
         port = int(b.get("port", CTX.port))
+        # Checked before tcpip: that is the step that opens the port.
+        ip = CTX.adb.device_ip(serial)
+        if ip and self._public_blocked(b, ip, port):
+            return
         ok = CTX.adb.tcpip(serial, port)
-        ip = CTX.adb.device_ip(serial) if ok else None
         connected = ""
         if ok and ip:
             import time
             time.sleep(2)
             connected = CTX.adb.connect(ip, port)
+            CTX.adb.wait_online(serial)  # switching makes USB authorize again too
         self._send_json({"ok": ok, "ip": ip, "connected": connected})
 
     def _api_scan(self):
         b = self._json_body()
         subnet = b.get("subnet", "").strip()
-        net = ipaddress.ip_network(subnet, strict=False) if subnet else default_subnet()
+        try:
+            net = parse_subnet(subnet) if subnet else default_subnet()
+        except ValueError as e:
+            return self._send_json({"error": f"invalid subnet: {e}"}, 400)
         if not net:
             return self._send_json({"error": "could not determine subnet"}, 400)
         self._send_json({"hosts": scan_subnet(net, CTX.port, quiet=True)})
@@ -186,7 +262,9 @@ class Handler(BaseHTTPRequestHandler):
         serial = b.get("serial", "")
         if not serial:
             return self._send_json({"error": "serial required"}, 400)
-        launch_scrcpy(CTX.scrcpy_path, serial, CTX.env)
+        err = start_error(launch_scrcpy(CTX.scrcpy_path, serial, CTX.env))
+        if err:
+            return self._send_json({"error": err}, 500)
         self._send_json({"ok": True})
 
     def _api_apps(self):
@@ -272,6 +350,9 @@ class Handler(BaseHTTPRequestHandler):
         download = q.get("download", "0") == "1"
         if not path:
             return self._send_json({"error": "path required"}, 400)
+        err = CTX.adb.read_error(serial, path)
+        if err:
+            return self._send_json({"error": err}, 404)
         data = CTX.adb.exec_out(serial, f"cat {shlex.quote(path)}", timeout=300)
         ctype = mimetypes.guess_type(path)[0] or "application/octet-stream"
         self._send_bytes(data, ctype, filename=os.path.basename(path) if download else None)
@@ -280,8 +361,12 @@ class Handler(BaseHTTPRequestHandler):
 def serve(adb: Adb, scrcpy_path: str, env: dict, host: str = "127.0.0.1",
           port: int = 8765, adb_port: int = ADB_PORT, open_browser: bool = True):
     global CTX
-    CTX = Context(adb=adb, scrcpy_path=scrcpy_path, env=env, port=adb_port)
-    httpd = ThreadingHTTPServer((host, port), Handler)
+    CTX = Context(adb=adb, scrcpy_path=scrcpy_path, env=env, port=adb_port, bind_host=host)
+    try:
+        httpd = PanelServer((host, port), Handler)
+    except OSError as e:
+        die(f"cannot listen on {host}:{port} ({e}); is a panel already running? "
+            "Try another --port")
     url = f"http://{host}:{port}/"
     log(f"web UI running at {url}  (Ctrl+C to stop)")
     if open_browser:
@@ -385,7 +470,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
       </div>
       <div class="card">
         <div class="row">
-          <input type="text" id="connhost" placeholder="192.168.1.50 (ip to connect)">
+          <input type="text" id="connhost" placeholder="saved name, ip or host:port">
           <button class="btn" onclick="connectHost()">adb connect</button>
           <button class="btn ghost" onclick="enableTcpip()">Enable Wi-Fi (tcpip 5555) on selected USB device</button>
         </div>
@@ -435,10 +520,21 @@ INDEX_HTML = r"""<!DOCTYPE html>
 
 <script>
 const $=s=>document.querySelector(s);
+// Names come from the device, so escape them in HTML and never put them in inline handlers.
+const esc=s=>String(s).replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
 let APPS=[];
 function dev(){return $('#device').value;}
 function toast(msg,kind){const t=$('#toast');t.textContent=msg;t.className='show '+(kind||'');setTimeout(()=>t.classList.remove('show'),4200);}
 async function api(path,opts){const r=await fetch(path,opts);const j=await r.json().catch(()=>({}));if(!r.ok||j.error){throw new Error(j.error||('HTTP '+r.status));}return j;}
+// POST JSON; if the server's public-IP guard objects, ask, then retry with consent.
+async function guardedPost(path,body){
+  const send=async b=>{const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});
+    return {r,j:await r.json().catch(()=>({}))};};
+  let {r,j}=await send(body);
+  if(j.needs_confirm){if(!confirm(j.error+'\n\nContinue anyway?'))throw new Error('cancelled');
+    ({r,j}=await send({...body,allow_public:true}));}
+  if(!r.ok||j.error)throw new Error(j.error||('HTTP '+r.status));
+  return j;}
 
 document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{
   document.querySelectorAll('nav button').forEach(x=>x.classList.remove('active'));
@@ -459,47 +555,51 @@ async function refreshDevices(){
     const tb=$('#devtable');tb.innerHTML='';
     devices.forEach(d=>{
       const tr=document.createElement('tr');
-      tr.innerHTML=`<td>${d.serial}</td><td>${d.model||'-'}</td><td>${d.android||'-'}</td>
+      tr.innerHTML=`<td>${esc(d.serial)}</td><td>${esc(d.model||'-')}</td><td>${esc(d.android||'-')}</td>
         <td><span class="chip">${d.wireless?'Wi-Fi':'USB'}</span></td>
-        <td><span class="chip ${d.state==='device'?'good':'bad'}">${d.state}</span></td>
-        <td>${d.wireless?`<button class="btn ghost" onclick="disconnect('${d.serial}')">disconnect</button>`:''}</td>`;
+        <td><span class="chip ${d.state==='device'?'good':'bad'}">${esc(d.state)}</span></td>
+        <td>${d.wireless?'<button class="btn ghost">disconnect</button>':''}</td>`;
+      if(d.wireless)tr.querySelector('button').onclick=()=>disconnect(d.serial);
       tb.appendChild(tr);});
   }catch(e){toast(e.message,'err');}
 }
 async function connectHost(){const host=$('#connhost').value.trim();if(!host)return;
-  try{const j=await api('/api/connect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({host})});
+  try{const j=await guardedPost('/api/connect',{host});
     toast(j.output,'ok');refreshDevices();}catch(e){toast(e.message,'err');}}
 async function disconnect(serial){try{const j=await api('/api/disconnect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({serial})});toast(j.output||'disconnected','ok');refreshDevices();}catch(e){toast(e.message,'err');}}
 async function enableTcpip(){const serial=dev();if(!serial)return toast('select a device','err');
-  toast('enabling tcpip...');try{const j=await api('/api/tcpip',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({serial})});
+  toast('enabling tcpip...');try{const j=await guardedPost('/api/tcpip',{serial});
     toast(j.ok?('Wi-Fi debugging enabled; '+(j.connected||('ip '+j.ip))):'tcpip failed',j.ok?'ok':'err');refreshDevices();}catch(e){toast(e.message,'err');}}
 async function scanNet(){const subnet=$('#subnet').value.trim();$('#scanout').innerHTML='<span class="spin"></span> scanning...';
   try{const j=await api('/api/scan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({subnet})});
     if(!j.hosts.length){$('#scanout').textContent='no hosts with :5555 found';return;}
-    $('#scanout').innerHTML='<span class="spin"></span> found '+j.hosts.length+' host(s); connecting...';
+    $('#scanout').innerHTML='<span class="spin"></span> found '+j.hosts.length+' host(s)';
     const results=[];
     for(const h of j.hosts){
-      try{const c=await api('/api/connect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({host:h})});results.push(c.output||(h+': connected'));}
+      if(!confirm('Connect to '+h+'? Only connect to devices you own or are authorized to test.'))continue;
+      try{const c=await guardedPost('/api/connect',{host:h});results.push(c.output||(h+': connected'));}
       catch(e){results.push(h+': '+e.message);}
     }
     $('#scanout').textContent='open :5555 -> '+j.hosts.join(', ');
-    toast(results.join('\n'),'ok');
+    if(results.length)toast(results.join('\n'),'ok');
     await refreshDevices();
   }catch(e){$('#scanout').textContent='';toast(e.message,'err');}}
 async function mirror(){const serial=dev();if(!serial)return toast('select a device','err');
-  try{await api('/api/mirror',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({serial})});toast('scrcpy launched','ok');}catch(e){toast(e.message,'err');}}
+  toast('starting scrcpy...');try{await api('/api/mirror',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({serial})});toast('scrcpy launched','ok');}catch(e){toast(e.message,'err');}}
 
 // ---- files ----
 async function browse(path){const serial=dev();if(!serial)return;
   try{const j=await api('/api/ls?serial='+encodeURIComponent(serial)+'&path='+encodeURIComponent(path));
     const parts=j.path.split('/').filter(Boolean);let acc='';const cr=$('#crumbs');
-    cr.innerHTML='<a onclick="browse(\'/\')">/</a>';
-    parts.forEach(p=>{acc+='/'+p;const a=acc;cr.innerHTML+=' <a onclick="browse(\''+a+'\')">'+p+'</a> /';});
+    const crumb=(label,to)=>{const a=document.createElement('a');a.textContent=label;a.onclick=()=>browse(to);cr.append(a);};
+    cr.innerHTML='';crumb('/','/');
+    parts.forEach(p=>{acc+='/'+p;crumb(p,acc);cr.append(' /');});
     const fl=$('#filelist');fl.innerHTML='';
     j.entries.forEach(e=>{const full=(j.path.endsWith('/')?j.path:j.path+'/')+e.name;
       const row=document.createElement('div');row.className='item';
-      row.innerHTML=`<span class="ic">${e.is_dir?'&#128193;':'&#128196;'}</span><span style="flex:1">${e.name}</span>`+
-        (e.is_dir?'':`<button class="btn ghost" onclick="event.stopPropagation();dl('${full.replace(/'/g,"\\'")}')">download</button>`);
+      row.innerHTML=`<span class="ic">${e.is_dir?'&#128193;':'&#128196;'}</span><span style="flex:1">${esc(e.name)}</span>`+
+        (e.is_dir?'':'<button class="btn ghost">download</button>');
+      if(!e.is_dir)row.querySelector('button').onclick=ev=>{ev.stopPropagation();dl(full);};
       row.onclick=()=>{if(e.is_dir)browse(full);else view(full);};
       fl.appendChild(row);});
   }catch(e){toast(e.message,'err');}}
@@ -513,7 +613,7 @@ async function loadGallery(){const serial=dev();if(!serial)return toast('select 
   try{const j=await api('/api/gallery?serial='+encodeURIComponent(serial));
     const g=$('#gallery');g.innerHTML='';$('#galinfo').textContent=j.images.length+' image(s)';
     j.images.forEach(p=>{const fig=document.createElement('figure');
-      fig.innerHTML=`<img loading="lazy" src="${fileUrl(p,false)}" onclick="$('#overlayimg').src=this.src;$('#overlay').classList.add('show')"><figcaption>${p.split('/').pop()}</figcaption>`;
+      fig.innerHTML=`<img loading="lazy" src="${esc(fileUrl(p,false))}" onclick="$('#overlayimg').src=this.src;$('#overlay').classList.add('show')"><figcaption>${esc(p.split('/').pop())}</figcaption>`;
       g.appendChild(fig);});
   }catch(e){$('#galinfo').textContent='';toast(e.message,'err');}}
 
@@ -522,7 +622,8 @@ async function loadApps(){const serial=dev();if(!serial)return toast('select a d
   try{const j=await api('/api/apps?serial='+encodeURIComponent(serial)+'&system='+($('#sysapps').checked?'1':'0'));APPS=j.packages;renderApps();}catch(e){toast(e.message,'err');}}
 function renderApps(){const f=$('#appfilter').value.toLowerCase();const tb=$('#apptable');tb.innerHTML='';
   APPS.filter(p=>p.toLowerCase().includes(f)).forEach(p=>{const tr=document.createElement('tr');
-    tr.innerHTML=`<td>${p}</td><td style="text-align:right"><button class="btn danger" onclick="uninstall('${p}')">uninstall</button></td>`;tb.appendChild(tr);});}
+    tr.innerHTML=`<td>${esc(p)}</td><td style="text-align:right"><button class="btn danger">uninstall</button></td>`;
+    tr.querySelector('button').onclick=()=>uninstall(p);tb.appendChild(tr);});}
 async function uninstall(pkg){if(!confirm('Uninstall '+pkg+' ?'))return;
   try{const j=await api('/api/uninstall',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({serial:dev(),package:pkg})});
     toast(j.output,j.ok?'ok':'err');if(j.ok)loadApps();}catch(e){toast(e.message,'err');}}
