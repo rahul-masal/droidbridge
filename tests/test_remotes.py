@@ -44,6 +44,9 @@ class FakeAdb:
     def device_ip(self, serial):
         return self.ip
 
+    def wait_online(self, serial):
+        return "device"
+
     def devices(self):
         return [Device("USB1", "device")]
 

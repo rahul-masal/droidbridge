@@ -355,9 +355,11 @@ on first run into a `vendor/` folder next to the executable.
 
 Running `droidbridge` with no command (or `droidbridge auto`) does this:
 
-1. For each **authorized USB device**, read its Wi-Fi IP (`wlan0` preferred).
+1. For each **authorized USB device**, read its Wi-Fi or hotspot IP, preferring
+   one on this computer's network. Mobile-data addresses are never used.
 2. Enable wireless debugging with `adb tcpip 5555`.
-3. `adb connect <ip>:5555`, so the device stays reachable without the cable.
+3. `adb connect <ip>:5555` and wait up to 15 seconds for the phone to allow this
+   computer, so the device stays reachable without the cable.
 4. *(optional, with `--scan`)* scan the subnet and — after asking — connect to
    other `:5555` hosts.
 5. Launch scrcpy, preferring the wireless connection over the USB one.
@@ -379,9 +381,15 @@ That's the execution policy, not DroidBridge. Use `.\droidbridge.cmd`, or
 `python -m droidbridge`, or run
 `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` once.
 
-**"no Wi-Fi IP found; leaving on USB".**
-The phone isn't on Wi-Fi, or it's on a network the host can't see. Connect the
-phone to the same Wi-Fi as your computer and try again.
+**"no Wi-Fi or hotspot IP found; leaving on USB".**
+The phone isn't on Wi-Fi and isn't sharing a hotspot. Connect the phone to the
+same Wi-Fi as your computer, or the computer to the phone's hotspot, and try again.
+
+**"has not allowed this computer".**
+Unlock the phone, tap **Allow** on the debugging prompt, then connect again.
+
+**"scrcpy stopped right away".**
+Run the `scrcpy -s <serial>` command shown in the message to see scrcpy's own error.
 
 **Wireless connection stopped working after I rebooted the phone.**
 `adb tcpip` doesn't survive a reboot. Replug over USB and re-run `droidbridge`

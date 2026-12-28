@@ -9,7 +9,7 @@ from pathlib import Path
 
 from . import acquire, apps as apps_mod, remotes
 from .core import ADB_PORT, Adb
-from .mirror import launch_scrcpy
+from .mirror import launch_scrcpy, start_error
 from .scan import default_subnet, parse_subnet, scan_subnet
 from .util import die, log, warn
 
@@ -45,8 +45,15 @@ def bootstrap(need_scrcpy: bool, path_setup: bool = False) -> Tooling:
 
 def pick_serial(adb: Adb, requested: str = "", prefer_wireless: bool = False) -> str:
     if requested:
+        state = adb.wait_online(requested)
+        if state != "device":
+            die(f"{requested} is {state or 'not connected'}; run 'droidbridge devices' to check")
         return requested
-    online = [d for d in adb.devices() if d.online]
+    devs = adb.devices()
+    if devs and not any(d.online for d in devs):
+        adb.wait_online(devs[0].serial)
+        devs = adb.devices()
+    online = [d for d in devs if d.online]
     if not online:
         die("no authorized devices connected")
     if prefer_wireless:
@@ -178,14 +185,20 @@ def cmd_scan(args):
 def cmd_mirror(args):
     t = bootstrap(need_scrcpy=True)
     serial = pick_serial(t.adb, args.serial, prefer_wireless=True)
-    launch_scrcpy(t.scrcpy_path, serial, t.env)
+    err = start_error(launch_scrcpy(t.scrcpy_path, serial, t.env))
+    if err:
+        die(f"{serial}: {err}; run 'scrcpy -s {serial}' to see why")
     log(f"scrcpy launched for {serial}")
 
 
 def cmd_apps(args):
     t = bootstrap(need_scrcpy=False)
     serial = pick_serial(t.adb, args.serial)
-    for p in apps_mod.list_packages(t.adb, serial, args.system):
+    try:
+        packages = apps_mod.list_packages(t.adb, serial, args.system)
+    except RuntimeError as e:
+        die(str(e))
+    for p in packages:
         print(f"  {p}")
 
 
@@ -240,7 +253,7 @@ def cmd_auto(args):
         log(f"USB device {d.serial} ({adb.model(d.serial)}) authorized")
         ip = adb.device_ip(d.serial)
         if not ip:
-            warn(f"{d.serial}: no Wi-Fi IP found; leaving on USB")
+            warn(f"{d.serial}: no Wi-Fi or hotspot IP found; leaving on USB")
             continue
         # Checked before tcpip: that is the step that opens the port.
         if not confirm_public(ip, args.port, args.allow_public):
@@ -252,6 +265,7 @@ def cmd_auto(args):
             continue
         time.sleep(2)
         log(f"{d.serial}: {adb.connect(ip, args.port)}")
+        adb.wait_online(d.serial)  # switching makes USB authorize again too
 
     if args.scan:
         if net:
@@ -282,7 +296,15 @@ def cmd_auto(args):
         warn("no authorized devices to mirror")
         return
     procs = [launch_scrcpy(t.scrcpy_path, s, t.env) for s in serials]
-    log(f"launched {len(procs)} scrcpy window(s)")
+    failed = 0
+    for s, proc in zip(serials, procs):
+        err = start_error(proc)
+        if err:
+            failed += 1
+            warn(f"{s}: {err}; run 'scrcpy -s {s}' to see why")
+    log(f"launched {len(procs) - failed} scrcpy window(s)")
+    if failed:
+        sys.exit(1)
 
 
 # --------------------------------------------------------------------------- #

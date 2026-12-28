@@ -7,6 +7,15 @@ import subprocess
 from .util import is_windows, log
 
 
+def start_error(proc, seconds: float = 4):
+    """Watch a new scrcpy briefly: an error message if it failed to start, else None."""
+    try:
+        code = proc.wait(timeout=seconds)
+    except subprocess.TimeoutExpired:
+        return None  # still running, so mirroring
+    return f"scrcpy stopped right away (exit code {code})" if code else None
+
+
 def launch_scrcpy(scrcpy_path: str, serial: str, env: dict, extra_args=None):
     log(f"launching scrcpy for {serial}")
     cmd = [scrcpy_path, "-s", serial, "--window-title", f"scrcpy {serial}"]

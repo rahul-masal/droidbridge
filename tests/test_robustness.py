@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import re
+import subprocess
 import sys
 import tempfile
 import threading
@@ -19,8 +20,8 @@ from urllib.parse import quote, unquote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from droidbridge import acquire, cli, scan, webui  # noqa: E402
-from droidbridge.core import Adb  # noqa: E402
+from droidbridge import acquire, apps, cli, mirror, scan, webui  # noqa: E402
+from droidbridge.core import Adb, Device  # noqa: E402
 
 
 def run_cli(*argv):
@@ -48,6 +49,7 @@ class InstallTests(unittest.TestCase):
         self.apk.write_bytes(b"x")
         self.gone = str(Path(tmp.name, "gone.apk"))
         self.adb = mock.Mock()
+        self.adb.wait_online.return_value = "device"
         tooling = SimpleNamespace(adb=self.adb)
         p = mock.patch.object(cli, "bootstrap", return_value=tooling)
         p.start()
@@ -71,6 +73,104 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("gone.apk", out)
         self.adb.run.assert_not_called()
+
+
+class DeviceAddressTests(unittest.TestCase):
+    CELL = "9: ccmni2    inet 100.64.0.20/8 scope global ccmni2"
+    HOTSPOT = "12: ap0    inet 10.42.0.46/24 brd 10.42.0.255 scope global ap0"
+    WIFI = "20: wlan0    inet 192.168.1.7/24 brd 192.168.1.255 scope global wlan0"
+    LO = "1: lo    inet 127.0.0.1/8 scope host lo"
+
+    def pick(self, *lines, pc="172.16.0.2"):
+        adb = Adb("adb")
+        with mock.patch.object(adb, "shell", return_value="\n".join(lines) + "\n"), \
+                mock.patch.object(scan, "primary_ipv4", return_value=pc):
+            return adb.device_ip("S")
+
+    def test_mobile_data_is_never_used(self):
+        self.assertIsNone(self.pick(self.LO, self.CELL))
+        self.assertEqual(self.pick(self.LO, self.CELL, self.HOTSPOT), "10.42.0.46")
+        self.assertEqual(self.pick(self.LO, self.CELL, self.WIFI), "192.168.1.7")
+
+    def test_prefers_the_network_this_computer_is_on(self):
+        self.assertEqual(self.pick(self.HOTSPOT, self.WIFI), "192.168.1.7")
+        self.assertEqual(self.pick(self.HOTSPOT, self.WIFI, pc="10.42.0.214"), "10.42.0.46")
+        self.assertEqual(self.pick(self.WIFI, pc=None), "192.168.1.7")
+
+
+@mock.patch("droidbridge.core.time.sleep", mock.Mock())
+@mock.patch("droidbridge.core.log", mock.Mock())
+class AuthorizationTests(unittest.TestCase):
+    TARGET = "10.0.0.2:5555"
+
+    def connect(self, reply, *states):
+        adb = Adb("adb")
+        seq = [[Device(self.TARGET, s)] if s else [] for s in states]
+        with mock.patch.object(adb, "run", return_value=SimpleNamespace(stdout=reply, stderr="")), \
+                mock.patch.object(adb, "devices", side_effect=seq):
+            return adb.connect("10.0.0.2")
+
+    def test_waits_until_allowed(self):
+        for reply in ("failed to authenticate to 10.0.0.2:5555", "already connected to 10.0.0.2:5555"):
+            with self.subTest(reply):
+                self.assertEqual(self.connect(reply, "unauthorized", "offline", "device"),
+                                 "connected to 10.0.0.2:5555")
+
+    def test_gives_up_with_advice(self):
+        adb = Adb("adb")
+        with mock.patch.object(adb, "devices", return_value=[Device("S", "unauthorized")]):
+            self.assertEqual(adb.wait_online("S", timeout=0), "unauthorized")
+        out = self.connect("failed to authenticate to 10.0.0.2:5555", "")
+        self.assertIn("accept the debugging prompt", out)
+
+
+class UnusableDeviceTests(unittest.TestCase):
+    def run_with(self, *argv, state="device", **attrs):
+        adb = mock.Mock(**attrs)
+        adb.wait_online.return_value = state
+        tooling = SimpleNamespace(adb=adb, scrcpy_path="x", env={})
+        with mock.patch.object(cli, "bootstrap", return_value=tooling):
+            return run_cli(*argv)
+
+    def test_missing_or_unauthorized_serial_is_an_error(self):
+        for state, text in (("", "not connected"), ("unauthorized", "unauthorized")):
+            for cmd in (["apps"], ["mirror"], ["uninstall", "a.b"]):
+                with self.subTest(cmd=cmd, state=state):
+                    code, out = self.run_with(*cmd, "--serial", "S", state=state)
+                    self.assertEqual(code, 1)
+                    self.assertIn(text, out)
+
+    def test_waits_when_no_serial_is_given(self):
+        lists = [[Device("S", "unauthorized")], [Device("S", "device")]]
+        adb = mock.Mock()
+        adb.devices.side_effect = lists
+        self.assertEqual(cli.pick_serial(adb), "S")
+        adb.wait_online.assert_called_once_with("S")
+
+    def test_package_list_errors(self):
+        def packages(stdout):
+            adb = mock.Mock()
+            adb.run.return_value = SimpleNamespace(returncode=1, stdout=stdout, stderr="device offline")
+            return apps.list_packages(adb, "S")
+        with self.assertRaisesRegex(RuntimeError, "device offline"):
+            packages("")
+        self.assertEqual(packages("package:a.b\n"), ["a.b"])  # partial errors keep the list
+
+    def test_scrcpy_that_dies_is_reported(self):
+        def start(code, wait):
+            return subprocess.Popen([sys.executable, "-c",
+                                     f"import sys,time; time.sleep({wait}); sys.exit({code})"])
+        self.assertIsNone(mirror.start_error(start(0, 0), 20))
+        alive = start(0, 30)
+        self.assertIsNone(mirror.start_error(alive, 0.2))
+        alive.kill()
+        alive.wait()
+        with mock.patch.object(cli, "launch_scrcpy", return_value=start(3, 0)), \
+                mock.patch.object(cli, "start_error", side_effect=lambda p: mirror.start_error(p, 20)):
+            code, out = self.run_with("mirror", "--serial", "S")
+        self.assertEqual(code, 1)
+        self.assertIn("exit code 3", out)
+        self.assertNotIn("launched", out)
 
 
 class ScanTests(unittest.TestCase):

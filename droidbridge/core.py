@@ -2,12 +2,21 @@
 
 from __future__ import annotations
 
+import ipaddress
 import re
 import shlex
 import subprocess
+import time
 from dataclasses import dataclass
 
+from .util import log
+
 ADB_PORT = 5555
+AUTH_WAIT = 15  # seconds; long enough to tap "Allow" on the device
+
+# Interfaces a computer can reach the device on, best first. Anything else, such as
+# mobile data (rmnet*, ccmni*) or a VPN on the phone (tun*), is not a local address.
+LAN_INTERFACES = ("wlan", "swlan", "softap", "ap", "wifi", "eth", "br")
 
 
 @dataclass
@@ -70,21 +79,45 @@ class Adb:
         return self.shell(serial, "getprop ro.build.version.release", timeout=10).strip()
 
     def device_ip(self, serial: str):
-        for cmd in ("ip -o -f inet addr show wlan0", "ip -o -f inet addr show"):
-            try:
-                out = self.shell(serial, cmd, timeout=15)
-            except subprocess.TimeoutExpired:
-                continue
-            for m in re.finditer(r"inet (\d+\.\d+\.\d+\.\d+)", out):
-                ip = m.group(1)
-                if not ip.startswith("127."):
-                    return ip
-        return None
+        """The device's Wi-Fi, hotspot or Ethernet address, or None. Prefers one on
+        this computer's own network: a phone can be on Wi-Fi and run a hotspot."""
+        from .scan import primary_ipv4  # scan imports this module
+        try:
+            out = self.shell(serial, "ip -o -f inet addr show", timeout=15)
+        except subprocess.TimeoutExpired:
+            return None
+        found = []
+        for name, addr in re.findall(r"^\d+:\s+(\S+)\s+inet (\d+\.\d+\.\d+\.\d+/\d+)", out, re.M):
+            kind = re.match(r"[a-z]*", name).group()
+            if kind in LAN_INTERFACES:
+                found.append((LAN_INTERFACES.index(kind), ipaddress.ip_interface(addr)))
+        if not found:
+            return None
+        mine = primary_ipv4()
+        near = [f for f in found if mine and ipaddress.ip_address(mine) in f[1].network]
+        return str(min(near or found)[1].ip)
 
     # -- connectivity ------------------------------------------------------- #
     def tcpip(self, serial: str, port: int = ADB_PORT) -> bool:
         r = self.run("-s", serial, "tcpip", str(port), timeout=20)
         return r.returncode == 0
+
+    def state(self, serial: str) -> str:
+        """"device" when usable, "" when not connected, else "unauthorized", "offline"..."""
+        return next((d.state for d in self.devices() if d.serial == serial), "")
+
+    def wait_online(self, serial: str, timeout: float = AUTH_WAIT) -> str:
+        """Wait while a connected device is still authorizing; return its final state."""
+        state = self.state(serial)
+        if state in ("", "device"):
+            return state
+        log(f"{serial}: waiting for the device to allow this computer "
+            "(tap Allow on its screen if it asks)")
+        deadline = time.monotonic() + timeout
+        while state != "device" and time.monotonic() < deadline:
+            time.sleep(0.3)
+            state = self.state(serial)
+        return state
 
     def connect(self, host: str, port: int = ADB_PORT, timeout: int = 15) -> str:
         target = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"  # bracket IPv6
@@ -92,7 +125,17 @@ class Adb:
             r = self.run("connect", target, timeout=timeout)
         except subprocess.TimeoutExpired:
             return f"timed out connecting to {target}"
-        return (r.stdout + r.stderr).strip()
+        out = (r.stdout + r.stderr).strip()
+        # adb reports "failed to authenticate" at once, but a device that already
+        # trusts this computer usually accepts it a few seconds later.
+        # A repeated connect says "already connected" even while it is still waiting.
+        if "failed to authenticate" in out or "already connected" in out:
+            state = self.wait_online(target)
+            if state == "device":
+                return f"connected to {target}"
+            return (f"{target} has not allowed this computer (state: {state or 'disconnected'}); "
+                    "accept the debugging prompt on the device, then connect again")
+        return out
 
     def disconnect(self, target: str = "") -> str:
         args = ("disconnect",) if not target else ("disconnect", target)

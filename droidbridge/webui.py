@@ -19,7 +19,7 @@ from urllib.parse import parse_qs, quote, urlparse
 
 from . import apps as apps_mod, remotes
 from .core import ADB_PORT, Adb
-from .mirror import launch_scrcpy
+from .mirror import launch_scrcpy, start_error
 from .scan import default_subnet, parse_subnet, scan_subnet
 from .util import die, is_windows, log
 
@@ -243,6 +243,7 @@ class Handler(BaseHTTPRequestHandler):
             import time
             time.sleep(2)
             connected = CTX.adb.connect(ip, port)
+            CTX.adb.wait_online(serial)  # switching makes USB authorize again too
         self._send_json({"ok": ok, "ip": ip, "connected": connected})
 
     def _api_scan(self):
@@ -261,7 +262,9 @@ class Handler(BaseHTTPRequestHandler):
         serial = b.get("serial", "")
         if not serial:
             return self._send_json({"error": "serial required"}, 400)
-        launch_scrcpy(CTX.scrcpy_path, serial, CTX.env)
+        err = start_error(launch_scrcpy(CTX.scrcpy_path, serial, CTX.env))
+        if err:
+            return self._send_json({"error": err}, 500)
         self._send_json({"ok": True})
 
     def _api_apps(self):
@@ -582,7 +585,7 @@ async function scanNet(){const subnet=$('#subnet').value.trim();$('#scanout').in
     await refreshDevices();
   }catch(e){$('#scanout').textContent='';toast(e.message,'err');}}
 async function mirror(){const serial=dev();if(!serial)return toast('select a device','err');
-  try{await api('/api/mirror',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({serial})});toast('scrcpy launched','ok');}catch(e){toast(e.message,'err');}}
+  toast('starting scrcpy...');try{await api('/api/mirror',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({serial})});toast('scrcpy launched','ok');}catch(e){toast(e.message,'err');}}
 
 // ---- files ----
 async function browse(path){const serial=dev();if(!serial)return;

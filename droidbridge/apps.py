@@ -15,12 +15,15 @@ BUNDLE_EXTS = (".xapk", ".apks", ".apkm", ".zip")
 
 def list_packages(adb: Adb, serial: str, include_system: bool = False):
     flag = "" if include_system else "-3"
-    out = adb.shell(serial, f"pm list packages {flag}".strip(), timeout=30)
+    r = adb.run("-s", serial, "shell", f"pm list packages {flag}".strip(), timeout=30)
     pkgs = []
-    for line in out.splitlines():
+    for line in r.stdout.splitlines():
         line = line.strip()
         if line.startswith("package:"):
             pkgs.append(line[len("package:"):])
+    # Phones with several users can list packages and still report an error.
+    if r.returncode != 0 and not pkgs:
+        raise RuntimeError(r.stderr.strip() or "could not list packages")
     pkgs.sort()
     return pkgs
 
