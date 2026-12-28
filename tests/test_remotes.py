@@ -173,9 +173,18 @@ class CliTests(TempConfig):
                 self.assertEqual(code, 0 if connects else 1)
 
     def test_scan_connect_guarded(self):
-        with mock.patch.object(cli, "scan_subnet", return_value=["10.0.0.4", PUBLIC]):
-            calls = self.run_cli("scan", "--subnet", "10.0.0.0/24", "--connect")[2]
-        self.assertEqual(calls, [("connect", "10.0.0.4", 5555)])
+        lan, pub = ("connect", "10.0.0.4", 5555), ("connect", PUBLIC, 5555)
+        for flags, answer, want in (
+            ([], EOFError, []), ([], "n", []), ([], "y", [lan, pub]),
+            (["--yes"], EOFError, [lan]),  # --yes must not cover public addresses
+            (["--allow-public"], EOFError, []),
+            (["--yes", "--allow-public"], EOFError, [lan, pub]),
+        ):
+            with self.subTest(flags=flags, answer=answer), \
+                    mock.patch.object(cli, "scan_subnet", return_value=["10.0.0.4", PUBLIC]):
+                calls = self.run_cli("scan", "--subnet", "10.0.0.0/24", "--connect",
+                                     *flags, answer=answer)[2]
+                self.assertEqual(calls, want)
 
     def test_auto_does_not_open_port_on_public_ip(self):
         calls = self.run_cli("auto", "--no-mirror", adb=FakeAdb(ip=PUBLIC))[2]
@@ -207,6 +216,48 @@ class WebTests(TempConfig):
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
         self.addCleanup(self.httpd.server_close)
         self.addCleanup(self.httpd.shutdown)
+
+    def request(self, method, path, body=None, **headers):
+        c = http.client.HTTPConnection("127.0.0.1", self.httpd.server_port, timeout=10)
+        self.addCleanup(c.close)
+        c.request(method, path, body, {k.replace("_", "-"): v for k, v in headers.items()})
+        r = c.getresponse()
+        r.read()
+        return r
+
+    def test_foreign_requests_blocked(self):
+        port = self.httpd.server_port
+        own = f"127.0.0.1:{port}"
+        body = json.dumps({"host": "10.0.0.3", "allow_public": True})
+        for headers in (
+            {"Origin": "https://evil.example"},
+            {"Origin": "null"},
+            {"Origin": "http://127.0.0.1:1"},
+            {"Origin": f"https://{own}"},
+            {"Sec_Fetch_Site": "cross-site"},
+            {"Host": f"evil.example:{port}", "Origin": f"http://evil.example:{port}"},
+            {"Host": ""},
+        ):
+            with self.subTest(headers):
+                self.assertEqual(self.request("POST", "/api/connect", body, **headers).status, 403)
+        self.assertEqual(self.adb.calls, [])
+        self.assertEqual(self.request("GET", "/api/devices", Host="evil.example").status, 403)
+
+    def test_own_requests_allowed(self):
+        port = self.httpd.server_port
+        body = json.dumps({"host": "10.0.0.3"})
+        for host in (f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"):
+            with self.subTest(host):
+                r = self.request("POST", "/api/connect", body, Host=host,
+                                 Origin=f"http://{host}", Sec_Fetch_Site="same-origin")
+                self.assertEqual(r.status, 200)
+        r = self.request("GET", "/", Sec_Fetch_Site="cross-site")
+        self.assertEqual((r.status, r.getheader("X-Frame-Options")), (200, "DENY"))
+
+    def test_custom_bind_name(self):
+        webui.CTX.bind_host = "MyPC"
+        self.assertEqual(self.request("POST", "/api/disconnect", "{}", Host="mypc:1",
+                                      Origin="http://mypc:1").status, 200)
 
     def post(self, path, body):
         c = http.client.HTTPConnection("127.0.0.1", self.httpd.server_port, timeout=10)

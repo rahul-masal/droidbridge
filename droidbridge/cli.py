@@ -60,6 +60,19 @@ def pick_serial(adb: Adb, requested: str = "", prefer_wireless: bool = False) ->
     die(f"multiple devices connected; pass --serial. Online:\n{listing}")
 
 
+def confirm_scanned(host: str, port: int, assume_yes: bool = False) -> bool:
+    """Ask before connecting to a host that a scan turned up."""
+    if assume_yes:
+        return True
+    try:
+        ans = input(f"Connect to {host}:{port}? (own/authorized only) [y/N] ").strip().lower()
+    except EOFError:
+        print()
+        warn(f"skipping {host}: no answer available; pass --yes to connect without asking")
+        return False
+    return ans in ("y", "yes")
+
+
 def confirm_public(host: str, port: int, allow: bool = False) -> bool:
     """Public-IP guard: True if it is OK to connect. Asks before a public address."""
     if allow:
@@ -149,7 +162,8 @@ def cmd_scan(args):
     log(f"hosts with tcp/{args.port} open: {hosts or '(none)'}")
     if args.connect:
         for h in hosts:
-            if not confirm_public(h, args.port, args.allow_public):
+            if not (confirm_scanned(h, args.port, args.yes)
+                    and confirm_public(h, args.port, args.allow_public)):
                 continue
             log(t.adb.connect(h, args.port))
 
@@ -234,14 +248,8 @@ def cmd_auto(args):
             for host in scan_subnet(net, args.port):
                 if allow is not None and host not in allow:
                     continue
-                if not args.yes:
-                    try:
-                        ans = input(f"Connect to {host}:{args.port}? (own/authorized only) [y/N] ").strip().lower()
-                    except EOFError:
-                        ans = "n"
-                    if ans not in ("y", "yes"):
-                        continue
-                if not confirm_public(host, args.port, args.allow_public):
+                if not (confirm_scanned(host, args.port, args.yes)
+                        and confirm_public(host, args.port, args.allow_public)):
                     continue
                 log(f"{host}: {adb.connect(host, args.port)}")
 
@@ -315,7 +323,8 @@ def build_parser():
     sp = sub.add_parser("scan", help="scan the local subnet for hosts on tcp/5555")
     sp.add_argument("--subnet")
     sp.add_argument("--port", type=int, default=ADB_PORT)
-    sp.add_argument("--connect", action="store_true", help="adb connect to every host found")
+    sp.add_argument("--connect", action="store_true", help="offer to adb connect to each host found")
+    sp.add_argument("--yes", action="store_true", help="connect without asking (own devices only)")
     _add_allow_public(sp)
     sp.set_defaults(func=cmd_scan)
 

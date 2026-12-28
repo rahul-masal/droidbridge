@@ -169,7 +169,7 @@ Run `droidbridge <command> -h` for the flags of any single command.
 | `remote add NAME TARGET [--port] [--force]` | Save an address under a name. |
 | `remote list` / `remote remove NAME` | Show or delete saved remotes. |
 | `remote-help [tailscale\|wireguard]` | Print VPN setup steps. |
-| `scan [--subnet] [--port] [--connect] [--allow-public]` | Scan the local subnet for open `:5555`. |
+| `scan [--subnet] [--port] [--connect] [--yes] [--allow-public]` | Scan the local subnet for open `:5555`. `--connect` asks before each host; `--yes` skips that. |
 | `mirror [--serial]` | Launch scrcpy (prefers the wireless device). |
 | `apps [--serial] [--system]` | List installed packages. |
 | `install APK... [--serial]` | Install an APK, a bundle, or split APKs together. |
@@ -258,6 +258,9 @@ Useful flags:
 - **Gallery** — photo thumbnails pulled on demand from DCIM / Pictures / Download
   / Movies.
 - **Apps** — drag-and-drop APK install, a filter box, and uninstall.
+
+The panel rejects requests that other websites try to send it through your
+browser. It has no login, though, so anyone who can reach its port can use it.
 
 The server binds to **localhost only** and talks to your local adb. It is a
 control surface for your own machine, so don't put it behind a public address

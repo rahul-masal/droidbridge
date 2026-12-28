@@ -32,10 +32,23 @@ class Context:
     scrcpy_path: str
     env: dict
     port: int = ADB_PORT
+    bind_host: str = "127.0.0.1"
 
 
 CTX: Context  # set by serve()
 STAGE = {}  # upload session id -> temp dir holding its parts
+
+
+def _trusted_host(header: str) -> bool:
+    """True if a Host header names this server by IP, localhost or --host."""
+    try:
+        name = urlparse(f"//{header}").hostname or ""
+        if name in ("localhost", CTX.bind_host.lower()):
+            return True
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        return False
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -73,14 +86,35 @@ class Handler(BaseHTTPRequestHandler):
     def _query(self):
         return {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
 
+    def _reject_foreign(self) -> bool:
+        """Refuse requests that other websites make through the user's browser.
+
+        Host must be an IP literal, localhost or --host, which defeats DNS
+        rebinding (that needs a domain name). Browsers attach Origin to every
+        cross-site POST, so when present it must be this panel's own. Clients
+        that send no Origin, such as curl, are local programs, not websites."""
+        host = self.headers.get("Host", "")
+        origin = self.headers.get("Origin")
+        if (_trusted_host(host) and origin in (None, f"http://{host}")
+                and self.headers.get("Sec-Fetch-Site") != "cross-site"):
+            return False
+        # Drain a small body so closing the socket doesn't discard the reply.
+        self.rfile.read(min(max(int(self.headers.get("Content-Length") or 0), 0), 65536))
+        self._send_json({"error": "request blocked: it did not come from this panel"}, 403)
+        return True
+
     # -- GET ---------------------------------------------------------------- #
     def do_GET(self):
         path = urlparse(self.path).path
         try:
+            # "/" stays reachable from links on other sites; it holds no data.
+            if path != "/" and self._reject_foreign():
+                return
             if path == "/":
                 body = INDEX_HTML.encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("X-Frame-Options", "DENY")  # no clickjacking
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -108,6 +142,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = urlparse(self.path).path
         try:
+            if self._reject_foreign():
+                return
             if path == "/api/connect":
                 self._api_connect()
             elif path == "/api/disconnect":
@@ -297,7 +333,7 @@ class Handler(BaseHTTPRequestHandler):
 def serve(adb: Adb, scrcpy_path: str, env: dict, host: str = "127.0.0.1",
           port: int = 8765, adb_port: int = ADB_PORT, open_browser: bool = True):
     global CTX
-    CTX = Context(adb=adb, scrcpy_path=scrcpy_path, env=env, port=adb_port)
+    CTX = Context(adb=adb, scrcpy_path=scrcpy_path, env=env, port=adb_port, bind_host=host)
     httpd = ThreadingHTTPServer((host, port), Handler)
     url = f"http://{host}:{port}/"
     log(f"web UI running at {url}  (Ctrl+C to stop)")
@@ -502,14 +538,15 @@ async function enableTcpip(){const serial=dev();if(!serial)return toast('select 
 async function scanNet(){const subnet=$('#subnet').value.trim();$('#scanout').innerHTML='<span class="spin"></span> scanning...';
   try{const j=await api('/api/scan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({subnet})});
     if(!j.hosts.length){$('#scanout').textContent='no hosts with :5555 found';return;}
-    $('#scanout').innerHTML='<span class="spin"></span> found '+j.hosts.length+' host(s); connecting...';
+    $('#scanout').innerHTML='<span class="spin"></span> found '+j.hosts.length+' host(s)';
     const results=[];
     for(const h of j.hosts){
+      if(!confirm('Connect to '+h+'? Only connect to devices you own or are authorized to test.'))continue;
       try{const c=await guardedPost('/api/connect',{host:h});results.push(c.output||(h+': connected'));}
       catch(e){results.push(h+': '+e.message);}
     }
     $('#scanout').textContent='open :5555 -> '+j.hosts.join(', ');
-    toast(results.join('\n'),'ok');
+    if(results.length)toast(results.join('\n'),'ok');
     await refreshDevices();
   }catch(e){$('#scanout').textContent='';toast(e.message,'err');}}
 async function mirror(){const serial=dev();if(!serial)return toast('select a device','err');
